@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# not Bend: this upstream Python runtime owns the worker condition.
 """Freehand runtime: one ReAct loop; the model decides everything else, including what stays in its context.
 
 A run lives in a session directory, $FREEHAND_SESSION (default /freehand). Only transcript edits are adopted at run
@@ -794,6 +795,7 @@ class Agent:
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_lock = threading.Condition()
+        self._background_waiting = self.model_picker_open = False
         self._keep_background = False
         self._background: dict[str, BackgroundJob] = {}
         self._finished: list[tuple[str, str]] = []
@@ -1741,6 +1743,21 @@ class Agent:
         self.meta["bash_calls"] += 1
         return result
 
+    @contextlib.contextmanager
+    def hold_background_wait(self) -> Iterator[bool]:
+        """Reserve the idle worker while a model picker reads and changes its session."""
+        with self._inbox_lock:
+            held = self._background_waiting and not self.model_picker_open
+            if held:
+                self.model_picker_open = True
+        try:
+            yield held
+        finally:
+            if held:
+                with self._inbox_lock:
+                    self.model_picker_open = False
+                    self._inbox_lock.notify_all()
+
     def background_jobs(self) -> list[tuple[str, int, str]]:
         with self._inbox_lock:
             return [(key, job.process.pid, job.command) for key, job in self._background.items()
@@ -2070,9 +2087,14 @@ class Agent:
             if reason := self._budget_stop():
                 return "stopped_max_cost", reason
             if waiting:
-                self.observe("background_wait")
                 with self._inbox_lock:
-                    self._inbox_lock.wait_for(lambda: self._finished or self._inbox or self._cancel.is_set())
+                    self._background_waiting = True
+                    try:
+                        self.observe("background_wait")
+                        self._inbox_lock.wait_for(lambda: not self.model_picker_open and
+                                                  (self._finished or self._inbox or self._cancel.is_set()))
+                    finally:
+                        self._background_waiting = False
                 waiting = False
             self._check_cancel()
             self.load_transcript_if_edited()

@@ -1,3 +1,4 @@
+# not Bend: this upstream terminal uses Python context managers to synchronize with its worker.
 """Interactive terminal session and the activity display shared with headless runs.
 
 The display is an observer on the runtime: it never changes what the model sees. What happened scrolls up as items:
@@ -1899,21 +1900,23 @@ class Interactive:
             cmd = ALIASES[cmd]
         if stripped.startswith("/") and cmd in COMMANDS:
             self.renderer.command(stripped)
-            if self.busy and cmd not in self.BUSY_OK:
-                # it cannot run mid-turn; back in the input, Enter runs it once the model is done
-                self.prefill = stripped
-                self.renderer.info(Text(f"{cmd} runs once the model is done; it is back in the input (esc stops "
-                                        "the model)", style="dim"))
-                return None
-            try:
-                return self.command(stripped)
-            except session.SettingsError as exc:      # config.json broke while the session was open
-                self.say(f"Not saved as a default: {exc}", "err")
-                return None
-            except OSError as exc:                    # a path that is not there, an editor that is not: said, not fatal
-                where = f": {exc.filename}" if exc.filename else ""
-                self.say(f"{cmd} failed, {exc.strerror or exc}{where}", "err")
-                return None
+            guard = self.agent.hold_background_wait() if cmd == "/model" and self.busy else contextlib.nullcontext()
+            with guard as held:
+                if self.busy and cmd not in self.BUSY_OK and not held:
+                    # it cannot run mid-turn; back in the input, Enter runs it once the model is done
+                    self.prefill = stripped
+                    self.renderer.info(Text(f"{cmd} runs once the model is done; it is back in the input (esc stops "
+                                            "the model)", style="dim"))
+                    return None
+                try:
+                    return self.command(stripped)
+                except session.SettingsError as exc:      # config.json broke while the session was open
+                    self.say(f"Not saved as a default: {exc}", "err")
+                    return None
+                except OSError as exc:                    # a path that is not there, an editor that is not: said, not fatal
+                    where = f": {exc.filename}" if exc.filename else ""
+                    self.say(f"{cmd} failed, {exc.strerror or exc}{where}", "err")
+                    return None
         model_text: str | None = None
         if re.fullmatch(r"/[a-z0-9][a-z0-9_-]*", cmd):
             # a command of your own, a skill by name, /init or /review: its text is the message
@@ -3315,12 +3318,13 @@ class Interactive:
 
     def move_connection(self, cid: str, name: str, model: str) -> None:
         """Continue this conversation on a model of another saved connection; new sessions keep their default."""
-        if self.busy:
+        if self.busy and not self.agent.model_picker_open:
             return
         had, effort = self.agent.provider.name, self.agent.cfg.get("reasoning_effort")
         try:
             changes, removed = connections.session_route(cid, model, self.cwd, effort)
-            with self.agent._session_lock():
+            # The parked submit worker already owns the session lock.
+            with contextlib.nullcontext() if self.agent.model_picker_open else self.agent._session_lock():
                 converted = connections.move_session(self.agent, changes, removed)
                 connections.write_session_route(self.dir / "config.json", changes, removed)
         except (SessionBusy, ValueError) as exc:

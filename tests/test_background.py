@@ -1,3 +1,4 @@
+# not Bend: the upstream regression uses its Python terminal driver and fake provider.
 """Background Bash uses the same session and model loop, including while the person is typing."""
 from __future__ import annotations
 
@@ -154,11 +155,15 @@ def test_terminal_interrupt_keeps_jobs_and_wakes_for_each_result(tmp_path):
         assert f"[background started: job ID t001_c1, shell PID {pid}]" in json.dumps(srv.requests[1]["input"])
         driver.send("/ps\r")
         wait_until(lambda: f"t001_c1  PID {pid}" in driver.out and "t002_c1  PID" in driver.out, what="both IDs")
+        driver.app.models = lambda: ["background-model"]
+        driver.send("/model background-model\r")
+        wait_until(lambda: driver.app.agent.cfg["model"] == "background-model", what="switch while jobs run")
         driver.send("/stop\r/stop t001_c2\r")
         wait_until(lambda: "Usage: /stop" in driver.out and "No running" in driver.out, what="invalid stops")
         assert len(srv.requests) == 3
         driver.send("/stop t002_c1\r")
         wait_until(lambda: "Second stopped" in driver.out, timeout=4, what="second result")
+        assert srv.requests[-1]["model"] == "background-model"
         assert not (work / "cleanup").exists()
         (work / "ready").touch()
         driver.wait_idle(5)
@@ -174,6 +179,41 @@ def test_terminal_interrupt_keeps_jobs_and_wakes_for_each_result(tmp_path):
     finally:
         (work / "ready").touch()
         driver.app.agent.cancel()
+        driver.quit()
+        srv.close()
+
+
+def test_terminal_background_completion_during_model_picker(tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="sleep 30", background=True)],
+                         [say("Waiting")], [say("Received")]])
+    session.save_setting("api_base", srv.url)
+    work = tmp_path / "project"
+    work.mkdir()
+    driver = Driver(session.create(work, interactive=True), work)
+    agent = driver.app.agent
+
+    select = driver.app.select
+
+    def choose(*args, **kwargs):
+        assert agent.stop_background("t001_c1")
+        with agent._inbox_lock:
+            assert agent._inbox_lock.wait_for(lambda: agent._finished, timeout=5)
+        assert len(srv.requests) == 2
+        return 0
+
+    try:
+        driver.app.models = lambda: ["picked-model"]
+        driver.app.other_connection_models = lambda: []
+        driver.app.select = choose
+        driver.send("start\r")
+        wait_until(lambda: agent._background_waiting, what="idle worker")
+        driver.send("/model\r")
+        wait_until(lambda: "Received" in driver.out, what="job delivered after model selection")
+        driver.wait_idle(5)
+        assert [request["model"] for request in srv.requests[2:]] == ["picked-model"]
+    finally:
+        driver.app.select = select
+        agent.cancel()
         driver.quit()
         srv.close()
 
